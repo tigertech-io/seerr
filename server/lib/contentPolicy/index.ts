@@ -25,10 +25,13 @@ import type {
 const DEFAULT_POLICY_PATH = '/app/config/content-policy/policy.yml';
 export const METADATA_FAILURE_NOTIFICATION_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const METADATA_FAILURE_PREWARM_RETRY_MS = 24 * 60 * 60 * 1000;
+export const SCHEDULED_LIBRARY_AUDIT_SOURCE = 'scheduled-library-audit';
+const LIBRARY_AUDIT_METADATA_STATE_EVENT = 'library_audit_metadata_state';
 
 type MetadataFetchErrorDetails = {
   errorName: string;
   statusCode?: number;
+  tmdbStatusCode?: number;
 };
 
 export const describeMetadataFetchError = (
@@ -43,10 +46,15 @@ export const describeMetadataFetchError = (
 
     const candidate = current as {
       cause?: unknown;
-      response?: { status?: unknown };
+      response?: { status?: unknown; data?: { status_code?: unknown } };
     };
     if (typeof candidate.response?.status === 'number') {
-      return { errorName, statusCode: candidate.response.status };
+      const tmdbStatusCode = candidate.response.data?.status_code;
+      return {
+        errorName,
+        statusCode: candidate.response.status,
+        ...(typeof tmdbStatusCode === 'number' ? { tmdbStatusCode } : {}),
+      };
     }
     current = candidate.cause;
   }
@@ -372,6 +380,22 @@ export class ContentPolicyEvaluator {
     return (await this.ensureLoaded()).mode;
   }
 
+  private async hasOpenAuditMissingRecord(
+    mediaType: MediaType,
+    tmdbId: number
+  ): Promise<boolean> {
+    const state = await getRepository(ContentPolicyEvent).findOne({
+      where: {
+        eventType: LIBRARY_AUDIT_METADATA_STATE_EVENT,
+        mediaType,
+        tmdbId,
+      },
+      order: { id: 'DESC' },
+      select: { details: true },
+    });
+    return state?.details.missing === true;
+  }
+
   public async fetchMetadata(
     mediaType: MediaType,
     tmdbId: number,
@@ -381,6 +405,8 @@ export class ContentPolicyEvaluator {
     } = {}
   ): Promise<ContentPolicyMetadata> {
     const tmdb = new TheMovieDb();
+    const scheduledAudit = options.source === SCHEDULED_LIBRARY_AUDIT_SOURCE;
+    let metadata: ContentPolicyMetadata;
     try {
       const raw =
         mediaType === MediaType.MOVIE
@@ -393,7 +419,7 @@ export class ContentPolicyEvaluator {
             results?: { id: number; name?: string }[];
           }
         | undefined;
-      return {
+      metadata = {
         id: Number(item.id),
         mediaType,
         adult: item.adult === true,
@@ -409,29 +435,39 @@ export class ContentPolicyEvaluator {
       };
     } catch (error) {
       const errorDetails = describeMetadataFetchError(error);
+      const missingRecord =
+        errorDetails.statusCode === 404 && errorDetails.tmdbStatusCode === 34;
       const fingerprint = `${errorDetails.errorName}:${
         errorDetails.statusCode ?? 'unknown'
-      }`;
+      }${missingRecord ? ':tmdb-34' : ''}`;
+      const scheduledAuditMissingRecord = scheduledAudit && missingRecord;
       const notificationRequested = options.notifyFailure !== false;
+      const missingRecordRepeat =
+        scheduledAuditMissingRecord &&
+        notificationRequested &&
+        (await this.hasOpenAuditMissingRecord(mediaType, tmdbId));
       const eventRepository = getRepository(ContentPolicyEvent);
-      const recentFailures = notificationRequested
-        ? await eventRepository.find({
-            where: {
-              eventType: 'metadata_fetch_failure',
-              mediaType,
-              tmdbId,
-              createdAt: MoreThan(
-                new Date(Date.now() - METADATA_FAILURE_NOTIFICATION_COOLDOWN_MS)
-              ),
-            },
-            order: { createdAt: 'DESC' },
-            take: 25,
-          })
-        : [];
+      const recentFailures =
+        notificationRequested && !scheduledAuditMissingRecord
+          ? await eventRepository.find({
+              where: {
+                eventType: 'metadata_fetch_failure',
+                mediaType,
+                tmdbId,
+                createdAt: MoreThan(
+                  new Date(
+                    Date.now() - METADATA_FAILURE_NOTIFICATION_COOLDOWN_MS
+                  )
+                ),
+              },
+              order: { createdAt: 'DESC' },
+              take: 25,
+            })
+          : [];
       const notificationSent = shouldNotifyMetadataFailure(
         recentFailures,
         fingerprint,
-        notificationRequested
+        notificationRequested && !missingRecordRepeat
       );
       await this.recordEvent('metadata_fetch_failure', {
         mediaType,
@@ -443,9 +479,11 @@ export class ContentPolicyEvaluator {
           notificationSent,
           notificationReason: notificationSent
             ? 'sent'
-            : notificationRequested
-              ? 'duplicate-suppressed'
-              : 'source-suppressed',
+            : missingRecordRepeat
+              ? 'missing-record-repeat-suppressed'
+              : notificationRequested
+                ? 'duplicate-suppressed'
+                : 'source-suppressed',
         },
       });
       if (notificationSent) {
@@ -454,6 +492,13 @@ export class ContentPolicyEvaluator {
           'Metadata evaluation failed closed',
           `${mediaType}:${tmdbId}`
         );
+        if (scheduledAuditMissingRecord) {
+          await this.recordEvent(LIBRARY_AUDIT_METADATA_STATE_EVENT, {
+            mediaType,
+            tmdbId,
+            details: { missing: true },
+          });
+        }
       }
       return {
         id: tmdbId,
@@ -464,6 +509,19 @@ export class ContentPolicyEvaluator {
         fetchFailureStatus: errorDetails.statusCode,
       };
     }
+
+    if (
+      scheduledAudit &&
+      metadata.id === tmdbId &&
+      (await this.hasOpenAuditMissingRecord(mediaType, tmdbId))
+    ) {
+      await this.recordEvent(LIBRARY_AUDIT_METADATA_STATE_EVENT, {
+        mediaType,
+        tmdbId,
+        details: { missing: false },
+      });
+    }
+    return metadata;
   }
 
   public async evaluate(

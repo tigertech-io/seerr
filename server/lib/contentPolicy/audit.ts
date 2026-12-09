@@ -5,7 +5,7 @@ import { MediaStatus, MediaType } from '@server/constants/media';
 import { getRepository } from '@server/datasource';
 import Media from '@server/entity/Media';
 import { getSettings } from '@server/lib/settings';
-import { getContentPolicyEvaluator } from '.';
+import { SCHEDULED_LIBRARY_AUDIT_SOURCE, getContentPolicyEvaluator } from '.';
 
 type ExternalIdLookup = Pick<TheMovieDb, 'getByExternalId'>;
 
@@ -121,7 +121,13 @@ const performContentPolicyLibraryAudit = async (
       const item = items[cursor++];
       const metadata = await evaluator.fetchMetadata(
         item.mediaType,
-        item.tmdbId
+        item.tmdbId,
+        {
+          source:
+            actorUserId === undefined
+              ? SCHEDULED_LIBRARY_AUDIT_SOURCE
+              : 'manual-library-audit',
+        }
       );
       for (const source of item.sources) {
         await evaluator.evaluate(item.mediaType, item.tmdbId, {

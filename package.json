@@ -1,6 +1,6 @@
 {
   "name": "seerr",
-  "version": "3.3.0-policy.10",
+  "version": "3.3.0-policy.11",
   "private": true,
   "packageManager": "pnpm@10.24.0",
   "scripts": {
